@@ -38,7 +38,7 @@ jobs:
 
       - name: Create release archive
         run: |
-          zip -r lib.zip . -x '.*' 'node_modules/*' 'src/*' 'spec/*' 'CVClientLA.md'
+          zip -r lib.zip . -x '.*' 'node_modules/*' 'src/*' 'spec/*' 'CVClientLA.md' 'package-lock.json'
 
       - name: Upload production artifacts
         run: |
