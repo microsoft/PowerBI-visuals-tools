@@ -45,18 +45,27 @@ export default class TemplateFetcher {
 
     async extractFiles(file) {
         const filePath = path.join(process.cwd(), file.path);
+        const visualFolder = path.dirname(filePath);
         const buffer = await fs.readFile(filePath);
         const zip = await JSZip.loadAsync(buffer);
 
         const filesList = Object.keys(zip.files);
         for (const filename of filesList) {
-            if (filename[filename.length - 1] === "/") {
-                // generate folders                            for exclude parent folder
-                const dest = path.join(path.dirname(filePath), path.join(filename, ".."));
+            const isFolder = filename[filename.length - 1] === "/";
+            // exclude parent folder
+            const dest = isFolder
+                ? path.join(visualFolder, path.join(filename, ".."))
+                : path.join(visualFolder, path.join(path.dirname(filename), "..", filename.split("/").pop() ?? ""));
+
+            const relativeDest = path.relative(visualFolder, dest);
+            if (relativeDest === ".." || relativeDest.startsWith(".." + path.sep) || path.isAbsolute(relativeDest)) {
+                ConsoleWriter.warning(`Skipped ${filename} from the template: it points outside of the visual folder`);
+                continue;
+            }
+
+            if (isFolder) {
                 await fs.ensureDir(dest);
             } else {
-                // write files into dirs                       for exclude parent folder
-                const dest = path.join(path.dirname(filePath), path.join(path.dirname(filename), "..", filename.split("/").pop() ?? ""));
                 const content = await zip.file(filename)?.async('nodebuffer');
                 await fs.writeFile(dest, content);
             }
