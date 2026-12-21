@@ -45,20 +45,27 @@ export default class TemplateFetcher {
 
     async extractFiles(file) {
         const filePath = path.join(process.cwd(), file.path);
+        const visualFolder = path.dirname(filePath);
         const buffer = await fs.readFile(filePath);
         const zip = await JSZip.loadAsync(buffer);
 
         const filesList = Object.keys(zip.files);
         for (const filename of filesList) {
-            if (filename[filename.length - 1] === "/") {
-                // generate folders                            for exclude parent folder
-                const dest = path.join(path.dirname(filePath), path.join(filename, ".."));
+            // Template archives keep everything in one top-level folder (e.g. "powerbi-visuals-circlecard-react-master/"), which maps to the visual folder
+            const topFolderEnd = filename.indexOf("/");
+            const dest = path.join(visualFolder, filename.substring(topFolderEnd + 1));
+
+            const relativeDest = path.relative(visualFolder, dest);
+            if (topFolderEnd === -1 || relativeDest === ".." || relativeDest.startsWith(".." + path.sep) || path.isAbsolute(relativeDest)) {
+                ConsoleWriter.warning(`Skipped ${filename} from the template: it points outside of the visual folder`);
+                continue;
+            }
+
+            if (filename.endsWith("/")) {
                 await fs.ensureDir(dest);
             } else {
-                // write files into dirs                       for exclude parent folder
-                const dest = path.join(path.dirname(filePath), path.join(path.dirname(filename), "..", filename.split("/").pop() ?? ""));
                 const content = await zip.file(filename)?.async('nodebuffer');
-                await fs.writeFile(dest, content);
+                await fs.outputFile(dest, content);
             }
         }
     }
