@@ -67,17 +67,29 @@ describe("TemplateFetcher", () => {
         FileSystem.deleteDirectory(tempPath);
     });
 
-    it("Should extract template files into the visual folder", async () => {
+    it("Should extract template files into the visual folder, keeping their subfolders", async () => {
         await extractTemplate({
             'template-main/': null,
             'template-main/package.json': 'package',
             'template-main/pbiviz.json': 'pbiviz',
             'template-main/src/': null,
-            'template-main/src/visual.ts': 'visual'
+            'template-main/src/visual.ts': 'visual',
+            'template-main/src/components/': null,
+            'template-main/src/components/component.tsx': 'component',
+            // no folder entry for assets/
+            'template-main/assets/icon.png': 'icon'
         });
 
+        expect(readdirSyncRecursive(visualPath).sort()).toEqual([
+            '/assets/icon.png',
+            '/package.json',
+            '/pbiviz.json',
+            '/src/components/component.tsx',
+            '/src/visual.ts',
+            '/template.zip'
+        ]);
         expect(fs.readFileSync(path.join(visualPath, 'package.json'), 'utf8')).toBe('package');
-        expect(fs.readFileSync(path.join(visualPath, 'pbiviz.json'), 'utf8')).toBe('pbiviz');
+        expect(fs.readFileSync(path.join(visualPath, 'src', 'components', 'component.tsx'), 'utf8')).toBe('component');
         expect(ConsoleWriter.warning).not.toHaveBeenCalled();
     });
 
