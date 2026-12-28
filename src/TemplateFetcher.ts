@@ -14,16 +14,18 @@ export default class TemplateFetcher {
     private visualName: string;
     private folderName: string;
     private apiVersion: string;
+    private force: boolean;
 
-    constructor(templateName: string, visualName: string, apiVersion: string) {
+    constructor(templateName: string, visualName: string, apiVersion: string, force = false) {
         this.templateName = templateName;
         this.visualName = visualName;
         this.folderName = `${this.visualName}`;
         this.apiVersion = apiVersion;
+        this.force = force;
     }
 
     fetch() {
-        const folder = createFolder.call(this, this.folderName);
+        const folder = this.createVisualFolder();
         download.call(this, config.visualTemplates[this.templateName], path.join(folder, "template.zip"))
             .then(this.extractFiles.bind(this))
             .then(this.removeZipFile.bind(this))
@@ -31,6 +33,19 @@ export default class TemplateFetcher {
             .then(this.setApiVersion.bind(this))
             .then(this.runNpmInstall.bind(this))
             .then(this.showNextSteps.bind(this));
+    }
+
+    createVisualFolder(): string {
+        const folder = path.join("./", this.folderName);
+        // lstat, so that a link at the folder's path counts as existing too
+        if (fs.lstatSync(folder, { throwIfNoEntry: false })) {
+            if (!this.force) {
+                throw new Error('This visual already exists. Use force to overwrite.');
+            }
+            // Extracting over the old tree could follow links left in it, so start from an empty folder
+            fs.removeSync(folder);
+        }
+        return createFolder.call(this, this.folderName);
     }
 
     async removeZipFile() {

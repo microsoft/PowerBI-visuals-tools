@@ -109,4 +109,50 @@ describe("TemplateFetcher", () => {
         expect(fs.readFileSync(path.join(visualPath, 'package.json'), 'utf8')).toBe('package');
         expect(ConsoleWriter.warning).toHaveBeenCalled();
     });
+
+    describe("with an existing visual folder", () => {
+        const outsidePath = path.join(tempPath, 'outside');
+        let startPath;
+
+        beforeEach(() => {
+            fs.outputFileSync(path.join(visualPath, 'old.txt'), 'old');
+            // The visual folder is created relative to the current directory
+            startPath = process.cwd();
+            process.chdir(path.dirname(visualPath));
+        });
+
+        afterEach(() => {
+            process.chdir(startPath);
+        });
+
+        it("Should reject it without force, like the bundled templates", () => {
+            const fetcher = new TemplateFetcher('circlecard', visualName, undefined);
+
+            expect(() => fetcher.createVisualFolder()).toThrowError('This visual already exists. Use force to overwrite.');
+            expect(readdirSyncRecursive(visualPath)).toEqual(['/old.txt']);
+        });
+
+        it("Should replace it with an empty folder with force", () => {
+            const folder = new TemplateFetcher('circlecard', visualName, undefined, true).createVisualFolder();
+
+            expect(path.resolve(folder)).toBe(visualPath);
+            expect(fs.readdirSync(visualPath)).toEqual([]);
+        });
+
+        it("Should not extract through a link left in the old folder", async () => {
+            fs.outputFileSync(path.join(outsidePath, 'keep.txt'), 'keep');
+            // A junction on Windows, which needs no admin rights; a symlink elsewhere
+            fs.symlinkSync(outsidePath, path.join(visualPath, 'src'), 'junction');
+
+            new TemplateFetcher('circlecard', visualName, undefined, true).createVisualFolder();
+            await extractTemplate({
+                'template-main/': null,
+                'template-main/src/visual.ts': 'visual'
+            });
+
+            expect(fs.lstatSync(path.join(visualPath, 'src')).isSymbolicLink()).toBe(false);
+            expect(fs.readFileSync(path.join(visualPath, 'src', 'visual.ts'), 'utf8')).toBe('visual');
+            expect(readdirSyncRecursive(outsidePath)).toEqual(['/keep.txt']);
+        });
+    });
 });
