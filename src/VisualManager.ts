@@ -241,7 +241,7 @@ export default class VisualManager {
         try {
             const config = await readJsonFromRoot('config.json');
             if(config.visualTemplates[generateOptions.template]){
-                new TemplateFetcher( generateOptions.template, visualName, undefined )
+                new TemplateFetcher( generateOptions.template, visualName, undefined, generateOptions.force )
                     .fetch();
                 return;
             }

@@ -1,8 +1,8 @@
 
-import { createFolder, download, readJsonFromRoot } from './utils.js';
+import { download, readJsonFromRoot } from './utils.js';
 import ConsoleWriter from './ConsoleWriter.js';
 import JSZip from 'jszip';
-import VisualGenerator from "./VisualGenerator.js";
+import VisualGenerator, { generateVisualName } from "./VisualGenerator.js";
 import { exec } from 'child_process';
 import fs from 'fs-extra';
 import path from 'path';
@@ -14,18 +14,44 @@ export default class TemplateFetcher {
     private visualName: string;
     private folderName: string;
     private apiVersion: string;
+    private force: boolean;
 
-    constructor(templateName: string, visualName: string, apiVersion: string) {
+    constructor(templateName: string, visualName: string, apiVersion: string, force = false) {
         this.templateName = templateName;
-        this.visualName = visualName;
+        this.visualName = TemplateFetcher.getVisualName(visualName);
         this.folderName = `${this.visualName}`;
         this.apiVersion = apiVersion;
+        this.force = force;
     }
 
-    fetch() {
-        const folder = createFolder.call(this, this.folderName);
-        download.call(this, config.visualTemplates[this.templateName], path.join(folder, "template.zip"))
+    /**
+     * Applies the bundled templates' name rules (see VisualGenerator.generateVisual), so the name is also a plain folder name
+     */
+    private static getVisualName(visualName: string): string {
+        const name = generateVisualName(visualName);
+        const validationResult = VisualGenerator.checkVisualName(name);
+        if (!name || validationResult) {
+            throw new Error(validationResult || "Invalid visual name");
+        }
+        // With force the folder is removed, so it has to be directly inside the current folder
+        const folder = path.resolve(name);
+        if (path.dirname(folder) !== path.resolve() || path.basename(folder) !== name) {
+            throw new Error("The visual folder has to be directly inside the current folder");
+        }
+        return name;
+    }
+
+    fetch(): Promise<void> {
+        this.checkVisualFolder();
+        // The template goes into a new folder next to the visual folder first, so that an existing visual is replaced only once the template is ready
+        const stagingFolder = fs.mkdtempSync(`.${this.folderName}-`);
+        return download.call(this, config.visualTemplates[this.templateName], path.join(stagingFolder, "template.zip"))
             .then(this.extractFiles.bind(this))
+            .then(() => this.replaceVisualFolder(stagingFolder))
+            .catch(async (error) => {
+                await fs.remove(stagingFolder).catch(() => ConsoleWriter.warning(`${stagingFolder} was not deleted`));
+                throw error;
+            })
             .then(this.removeZipFile.bind(this))
             .then(this.setVisualGUID.bind(this))
             .then(this.setApiVersion.bind(this))
@@ -33,32 +59,66 @@ export default class TemplateFetcher {
             .then(this.showNextSteps.bind(this));
     }
 
+    checkVisualFolder() {
+        // lstat, so that a link at the folder's path counts as existing too
+        if (!this.force && fs.lstatSync(this.folderName, { throwIfNoEntry: false })) {
+            throw new Error('This visual already exists. Use force to overwrite.');
+        }
+    }
+
+    async replaceVisualFolder(stagingFolder: string) {
+        // Again, in case the folder was created during the download
+        this.checkVisualFolder();
+        // The old folder is moved aside first, so that it can be put back if the new one can't be moved in
+        const oldFolder = fs.lstatSync(this.folderName, { throwIfNoEntry: false }) ? `${stagingFolder}-old` : undefined;
+        if (oldFolder) {
+            await fs.rename(this.folderName, oldFolder);
+        }
+        try {
+            await fs.rename(stagingFolder, this.folderName);
+        } catch (error) {
+            if (oldFolder) {
+                await fs.rename(oldFolder, this.folderName);
+            }
+            throw error;
+        }
+        if (oldFolder) {
+            // Links left in the old folder are removed, not followed
+            await fs.remove(oldFolder).catch(() => ConsoleWriter.warning(`${oldFolder} was not deleted`));
+        }
+    }
+
     async removeZipFile() {
         const folder = path.join("./", this.folderName);
         const fileName = path.join(folder, "template.zip");
-        await fs.unlink(`.${path.sep}${fileName}`, (err) => {
-            if (err) {
-                ConsoleWriter.warning(`.${path.sep}${fileName} was not deleted`);
-            }
+        await fs.unlink(`.${path.sep}${fileName}`).catch(() => {
+            ConsoleWriter.warning(`.${path.sep}${fileName} was not deleted`);
         });
     }
 
     async extractFiles(file) {
         const filePath = path.join(process.cwd(), file.path);
+        const visualFolder = path.dirname(filePath);
         const buffer = await fs.readFile(filePath);
         const zip = await JSZip.loadAsync(buffer);
 
         const filesList = Object.keys(zip.files);
         for (const filename of filesList) {
-            if (filename[filename.length - 1] === "/") {
-                // generate folders                            for exclude parent folder
-                const dest = path.join(path.dirname(filePath), path.join(filename, ".."));
+            // Template archives keep everything in one top-level folder (e.g. "powerbi-visuals-circlecard-react-master/"), which maps to the visual folder
+            const topFolderEnd = filename.indexOf("/");
+            const dest = path.join(visualFolder, filename.substring(topFolderEnd + 1));
+
+            const relativeDest = path.relative(visualFolder, dest);
+            if (topFolderEnd === -1 || relativeDest === ".." || relativeDest.startsWith(".." + path.sep) || path.isAbsolute(relativeDest)) {
+                ConsoleWriter.warning(`Skipped ${filename} from the template: it points outside of the visual folder`);
+                continue;
+            }
+
+            if (filename.endsWith("/")) {
                 await fs.ensureDir(dest);
             } else {
-                // write files into dirs                       for exclude parent folder
-                const dest = path.join(path.dirname(filePath), path.join(path.dirname(filename), "..", filename.split("/").pop() ?? ""));
                 const content = await zip.file(filename)?.async('nodebuffer');
-                await fs.writeFile(dest, content);
+                await fs.outputFile(dest, content);
             }
         }
     }

@@ -57,7 +57,7 @@ function generateVisualOptions(visualName, apiVersion) {
 /**
  * 
  */
-function generateVisualName(displayName) {
+export function generateVisualName(displayName) {
     return displayName.replace(/(?:^\w|[A-Z]|\b\w|_|\s+)/g, (match, index) => {
         if (/\s|_+/.test(match)) {
             return "";

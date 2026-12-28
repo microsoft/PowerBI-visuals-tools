@@ -6,12 +6,17 @@ import { fileURLToPath } from 'node:url';
 export function download(url, pathToFile) {
     return new Promise((resolve, reject) => {
         const fileStream = fs.createWriteStream(pathToFile);
+        let error;
+        fileStream.on('error', (streamError) => {
+            error = streamError;
+        });
+        // Settles once the file is closed, so that it can be deleted after a failed download
+        fileStream.on('close', () => error ? reject(error) : resolve(fileStream));
         https.get(url, (res) => {
+            res.on('error', (resError) => fileStream.destroy(resError));
             res.pipe(fileStream);
-            fileStream.on('close', () => resolve(fileStream));
-            res.on('error', (error) => reject(error));
         })
-            .on('error', (error) => reject(error));
+            .on('error', (requestError) => fileStream.destroy(requestError));
     });
 }
 
