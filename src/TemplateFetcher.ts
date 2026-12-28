@@ -1,8 +1,8 @@
 
-import { createFolder, download, readJsonFromRoot } from './utils.js';
+import { download, readJsonFromRoot } from './utils.js';
 import ConsoleWriter from './ConsoleWriter.js';
 import JSZip from 'jszip';
-import VisualGenerator from "./VisualGenerator.js";
+import VisualGenerator, { generateVisualName } from "./VisualGenerator.js";
 import { exec } from 'child_process';
 import fs from 'fs-extra';
 import path from 'path';
@@ -18,16 +18,40 @@ export default class TemplateFetcher {
 
     constructor(templateName: string, visualName: string, apiVersion: string, force = false) {
         this.templateName = templateName;
-        this.visualName = visualName;
+        this.visualName = TemplateFetcher.getVisualName(visualName);
         this.folderName = `${this.visualName}`;
         this.apiVersion = apiVersion;
         this.force = force;
     }
 
-    fetch() {
-        const folder = this.createVisualFolder();
-        download.call(this, config.visualTemplates[this.templateName], path.join(folder, "template.zip"))
+    /**
+     * Applies the bundled templates' name rules (see VisualGenerator.generateVisual), so the name is also a plain folder name
+     */
+    private static getVisualName(visualName: string): string {
+        const name = generateVisualName(visualName);
+        const validationResult = VisualGenerator.checkVisualName(name);
+        if (!name || validationResult) {
+            throw new Error(validationResult || "Invalid visual name");
+        }
+        // With force the folder is removed, so it has to be directly inside the current folder
+        const folder = path.resolve(name);
+        if (path.dirname(folder) !== path.resolve() || path.basename(folder) !== name) {
+            throw new Error("The visual folder has to be directly inside the current folder");
+        }
+        return name;
+    }
+
+    fetch(): Promise<void> {
+        this.checkVisualFolder();
+        // The template goes into a new folder next to the visual folder first, so that an existing visual is replaced only once the template is ready
+        const stagingFolder = fs.mkdtempSync(`.${this.folderName}-`);
+        return download.call(this, config.visualTemplates[this.templateName], path.join(stagingFolder, "template.zip"))
             .then(this.extractFiles.bind(this))
+            .then(() => this.replaceVisualFolder(stagingFolder))
+            .catch(async (error) => {
+                await fs.remove(stagingFolder).catch(() => ConsoleWriter.warning(`${stagingFolder} was not deleted`));
+                throw error;
+            })
             .then(this.removeZipFile.bind(this))
             .then(this.setVisualGUID.bind(this))
             .then(this.setApiVersion.bind(this))
@@ -35,26 +59,40 @@ export default class TemplateFetcher {
             .then(this.showNextSteps.bind(this));
     }
 
-    createVisualFolder(): string {
-        const folder = path.join("./", this.folderName);
+    checkVisualFolder() {
         // lstat, so that a link at the folder's path counts as existing too
-        if (fs.lstatSync(folder, { throwIfNoEntry: false })) {
-            if (!this.force) {
-                throw new Error('This visual already exists. Use force to overwrite.');
-            }
-            // Extracting over the old tree could follow links left in it, so start from an empty folder
-            fs.removeSync(folder);
+        if (!this.force && fs.lstatSync(this.folderName, { throwIfNoEntry: false })) {
+            throw new Error('This visual already exists. Use force to overwrite.');
         }
-        return createFolder.call(this, this.folderName);
+    }
+
+    async replaceVisualFolder(stagingFolder: string) {
+        // Again, in case the folder was created during the download
+        this.checkVisualFolder();
+        // The old folder is moved aside first, so that it can be put back if the new one can't be moved in
+        const oldFolder = fs.lstatSync(this.folderName, { throwIfNoEntry: false }) ? `${stagingFolder}-old` : undefined;
+        if (oldFolder) {
+            await fs.rename(this.folderName, oldFolder);
+        }
+        try {
+            await fs.rename(stagingFolder, this.folderName);
+        } catch (error) {
+            if (oldFolder) {
+                await fs.rename(oldFolder, this.folderName);
+            }
+            throw error;
+        }
+        if (oldFolder) {
+            // Links left in the old folder are removed, not followed
+            await fs.remove(oldFolder).catch(() => ConsoleWriter.warning(`${oldFolder} was not deleted`));
+        }
     }
 
     async removeZipFile() {
         const folder = path.join("./", this.folderName);
         const fileName = path.join(folder, "template.zip");
-        await fs.unlink(`.${path.sep}${fileName}`, (err) => {
-            if (err) {
-                ConsoleWriter.warning(`.${path.sep}${fileName} was not deleted`);
-            }
+        await fs.unlink(`.${path.sep}${fileName}`).catch(() => {
+            ConsoleWriter.warning(`.${path.sep}${fileName} was not deleted`);
         });
     }
 

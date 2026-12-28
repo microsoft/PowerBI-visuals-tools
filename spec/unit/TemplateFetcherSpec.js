@@ -27,7 +27,10 @@
 "use strict";
 
 import fs from 'fs-extra';
+import https from 'https';
 import path from 'path';
+import { EventEmitter } from 'events';
+import { Readable } from 'stream';
 import JSZip from 'jszip';
 import ConsoleWriter from '../../lib/ConsoleWriter.js';
 import TemplateFetcher from '../../lib/TemplateFetcher.js';
@@ -40,7 +43,7 @@ const visualName = 'visualName';
 const visualSubPath = ['level1', 'level2', visualName];
 const visualPath = path.join(tempPath, ...visualSubPath);
 
-async function extractTemplate(entries) {
+function createZip(entries) {
     const zip = new JSZip();
     for (const [name, content] of Object.entries(entries)) {
         if (name.endsWith('/')) {
@@ -49,8 +52,12 @@ async function extractTemplate(entries) {
             zip.file(name, content, { createFolders: false });
         }
     }
+    return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function extractTemplate(entries) {
     const zipPath = path.join(visualPath, 'template.zip');
-    fs.writeFileSync(zipPath, await zip.generateAsync({ type: 'nodebuffer' }));
+    fs.writeFileSync(zipPath, await createZip(entries));
     await new TemplateFetcher('circlecard', visualName, undefined)
         .extractFiles({ path: path.relative(process.cwd(), zipPath) });
 }
@@ -110,49 +117,134 @@ describe("TemplateFetcher", () => {
         expect(ConsoleWriter.warning).toHaveBeenCalled();
     });
 
-    describe("with an existing visual folder", () => {
+    describe("creating a visual", () => {
         const outsidePath = path.join(tempPath, 'outside');
+        const template = {
+            'template-main/': null,
+            'template-main/pbiviz.json': JSON.stringify({ visual: {} }),
+            'template-main/src/': null,
+            'template-main/src/visual.ts': 'visual'
+        };
         let startPath;
+
+        // Answers the template request with the given archive, or fails it without one
+        function serveTemplate(archive) {
+            https.get.and.callFake((url, onResponse) => {
+                const request = new EventEmitter();
+                process.nextTick(() => archive
+                    ? onResponse(Readable.from([archive]))
+                    : request.emit('error', new Error('Download failed')));
+                return request;
+            });
+        }
 
         beforeEach(() => {
             fs.outputFileSync(path.join(visualPath, 'old.txt'), 'old');
+            fs.outputFileSync(path.join(outsidePath, 'keep.txt'), 'keep');
             // The visual folder is created relative to the current directory
             startPath = process.cwd();
             process.chdir(path.dirname(visualPath));
+            spyOn(https, 'get');
+            spyOn(TemplateFetcher.prototype, 'runNpmInstall').and.resolveTo(true);
+            spyOn(ConsoleWriter, 'info');
+            spyOn(ConsoleWriter, 'blank');
         });
 
         afterEach(() => {
             process.chdir(startPath);
         });
 
-        it("Should reject it without force, like the bundled templates", () => {
+        it("Should name the visual like the bundled templates do", async () => {
+            serveTemplate(await createZip(template));
+
+            await new TemplateFetcher('circlecard', 'My Visual', undefined).fetch();
+
+            expect(readdirSyncRecursive('myVisual').sort()).toEqual(['/pbiviz.json', '/src/visual.ts']);
+            expect(fs.readJsonSync(path.join('myVisual', 'pbiviz.json')).visual.guid).toMatch(/^myVisual[0-9A-F]{32}$/);
+            expect(fs.readdirSync('.').sort()).toEqual(['myVisual', visualName]);
+        });
+
+        const unsafeNames = {
+            'the current folder': '.',
+            'the parent folder': '..',
+            'a relative path': '../../outside',
+            'an absolute path': outsidePath
+        };
+        for (const [description, name] of Object.entries(unsafeNames)) {
+            it(`Should reject ${description} as the visual name before changing anything, even with force`, () => {
+                const filesBefore = readdirSyncRecursive(tempPath);
+
+                expect(() => new TemplateFetcher('circlecard', name, undefined, true).fetch()).toThrowError(/^The visual name can/);
+
+                expect(https.get).not.toHaveBeenCalled();
+                expect(readdirSyncRecursive(tempPath)).toEqual(filesBefore);
+                expect(fs.readdirSync('.')).toEqual([visualName]);
+            });
+        }
+
+        it("Should reject an existing visual folder without force, like the bundled templates", () => {
             const fetcher = new TemplateFetcher('circlecard', visualName, undefined);
 
-            expect(() => fetcher.createVisualFolder()).toThrowError('This visual already exists. Use force to overwrite.');
+            expect(() => fetcher.fetch()).toThrowError('This visual already exists. Use force to overwrite.');
+
+            expect(https.get).not.toHaveBeenCalled();
             expect(readdirSyncRecursive(visualPath)).toEqual(['/old.txt']);
+            expect(fs.readdirSync('.')).toEqual([visualName]);
         });
 
-        it("Should replace it with an empty folder with force", () => {
-            const folder = new TemplateFetcher('circlecard', visualName, undefined, true).createVisualFolder();
+        it("Should replace an existing visual folder with force", async () => {
+            serveTemplate(await createZip(template));
 
-            expect(path.resolve(folder)).toBe(visualPath);
-            expect(fs.readdirSync(visualPath)).toEqual([]);
+            await new TemplateFetcher('circlecard', visualName, undefined, true).fetch();
+
+            expect(readdirSyncRecursive(visualPath).sort()).toEqual(['/pbiviz.json', '/src/visual.ts']);
+            expect(fs.readJsonSync(path.join(visualPath, 'pbiviz.json')).visual.guid).toMatch(/^visualName[0-9A-F]{32}$/);
+            expect(fs.readdirSync('.')).toEqual([visualName]);
         });
 
-        it("Should not extract through a link left in the old folder", async () => {
-            fs.outputFileSync(path.join(outsidePath, 'keep.txt'), 'keep');
+        it("Should not follow a link left in the old folder", async () => {
             // A junction on Windows, which needs no admin rights; a symlink elsewhere
             fs.symlinkSync(outsidePath, path.join(visualPath, 'src'), 'junction');
+            serveTemplate(await createZip(template));
 
-            new TemplateFetcher('circlecard', visualName, undefined, true).createVisualFolder();
-            await extractTemplate({
-                'template-main/': null,
-                'template-main/src/visual.ts': 'visual'
-            });
+            await new TemplateFetcher('circlecard', visualName, undefined, true).fetch();
 
             expect(fs.lstatSync(path.join(visualPath, 'src')).isSymbolicLink()).toBe(false);
             expect(fs.readFileSync(path.join(visualPath, 'src', 'visual.ts'), 'utf8')).toBe('visual');
             expect(readdirSyncRecursive(outsidePath)).toEqual(['/keep.txt']);
+        });
+
+        it("Should keep the existing visual folder if the download fails", async () => {
+            serveTemplate();
+            spyOn(fs, 'createWriteStream').and.callThrough();
+
+            await expectAsync(new TemplateFetcher('circlecard', visualName, undefined, true).fetch()).toBeRejectedWithError('Download failed');
+
+            expect(fs.createWriteStream.calls.mostRecent().returnValue.closed).withContext('the template file is closed').toBeTrue();
+            expect(readdirSyncRecursive(visualPath)).toEqual(['/old.txt']);
+            expect(fs.readdirSync('.')).toEqual([visualName]);
+        });
+
+        it("Should keep the existing visual folder if the download is not a template", async () => {
+            serveTemplate(Buffer.from('Not Found'));
+
+            await expectAsync(new TemplateFetcher('circlecard', visualName, undefined, true).fetch()).toBeRejected();
+
+            expect(readdirSyncRecursive(visualPath)).toEqual(['/old.txt']);
+            expect(fs.readdirSync('.')).toEqual([visualName]);
+        });
+
+        it("Should put the existing visual folder back if the template can't be moved in", async () => {
+            serveTemplate(await createZip(template));
+            const rename = fs.rename;
+            spyOn(fs, 'rename').and.callFake((from, to) => fs.existsSync(path.join(from, 'pbiviz.json'))
+                ? Promise.reject(new Error('Rename failed'))
+                : rename(from, to));
+
+            await expectAsync(new TemplateFetcher('circlecard', visualName, undefined, true).fetch()).toBeRejectedWithError('Rename failed');
+
+            expect(readdirSyncRecursive(visualPath)).toEqual(['/old.txt']);
+            expect(fs.readdirSync('.')).toEqual([visualName]);
         });
     });
 });
